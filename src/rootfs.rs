@@ -17,7 +17,7 @@ const CALAMARES_BRIDGE: &str = "/cdrom";
 /// Root images on the live medium, in order: EROFS first, squashfs for older media.
 const ZAINIUM_ROOT_IMAGE_CANDIDATES: &[&str] = &["zaisys/zairoot.img", "zaisys/zairoot.squashfs"];
 const SEARCH_FILESYSTEMS: &[&str] = &[
-    "iso9660", "udf", "erofs", "squashfs", "ext4", "xfs", "btrfs", "f2fs", "vfat",
+    "iso9660", "udf", "erofs", "squashfs", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs3",
 ];
 
 /// Request next free loop device number
@@ -232,7 +232,92 @@ pub fn prepare_live_medium_bridge() -> Result<Option<PathBuf>, String> {
             return Ok(Some(image_path));
         }
 
+        if let Some(image_path) = try_live_iso_file(Path::new(LIVE_SEARCH_MOUNT))? {
+            return Ok(Some(image_path));
+        }
+
         cleanup_mount(Path::new(LIVE_SEARCH_MOUNT));
+    }
+
+    Ok(None)
+}
+
+/// Ventoy and similar USB tools expose the medium as a Zainium `.iso` FILE on a data
+/// partition, not an extracted tree. Find that file, loop-mount it (iso9660) at
+/// LIVE_MEDIUM_MOUNT and return the root image path inside it. Only reached when the
+/// direct scan found nothing, so it adds no cost to a normal boot. `search_mount` stays
+/// mounted on success: its loop device pins the backing file across switch_root.
+fn try_live_iso_file(search_mount: &Path) -> Result<Option<PathBuf>, String> {
+    // The ISO sits at the top level or one folder down (Ventoy keeps them either way).
+    let mut dirs = vec![search_mount.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(search_mount) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+
+    let mut isos: Vec<PathBuf> = Vec::new();
+    for d in &dirs {
+        if let Ok(entries) = fs::read_dir(d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let is_iso = p
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("iso"))
+                    .unwrap_or(false);
+                if is_iso && p.is_file() {
+                    isos.push(p);
+                }
+            }
+        }
+    }
+    isos.sort();
+
+    for iso in isos {
+        let iso_str = match iso.to_str() {
+            Some(s) => s,
+            None => continue,
+        };
+        klog!("  Trying live ISO file {}...", iso_str);
+
+        // iso9660 uses the 512-byte loop default, so pass block_size 0.
+        let loop_dev = match setup_loop_ioctl(iso_str, 0) {
+            Ok(d) => d,
+            Err(e) => {
+                klog!("    loop attach failed: {}", e);
+                continue;
+            }
+        };
+
+        fs::create_dir_all(LIVE_MEDIUM_MOUNT).ok();
+        cleanup_mount(Path::new(LIVE_MEDIUM_MOUNT));
+        let mounted = mount(
+            Some(loop_dev.as_str()),
+            Path::new(LIVE_MEDIUM_MOUNT),
+            Some("iso9660"),
+            MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .is_ok();
+        if !mounted {
+            klog!("    not an iso9660 image, skipping");
+            continue;
+        }
+
+        let found = ZAINIUM_ROOT_IMAGE_CANDIDATES
+            .iter()
+            .find(|rel| Path::new(LIVE_MEDIUM_MOUNT).join(rel).exists());
+        if let Some(rel) = found {
+            klog!("  ✓ Found Zainium medium inside {} ({})", iso_str, rel);
+            bridge_calamares_source()?;
+            return Ok(Some(Path::new(LIVE_MEDIUM_MOUNT).join(rel)));
+        }
+
+        cleanup_mount(Path::new(LIVE_MEDIUM_MOUNT));
     }
 
     Ok(None)
@@ -254,7 +339,7 @@ pub fn mount_live_root(
         )
     })?;
 
-    let loop_device = setup_loop_ioctl(image_str)?;
+    let loop_device = setup_loop_ioctl(image_str, 4096)?;
 
     // loopfstype= wins, otherwise the image's extension tells EROFS from squashfs
     let mount_fstype = cmdline.loop_fstype.as_deref().unwrap_or_else(|| {
@@ -393,7 +478,7 @@ pub fn find_root(cmdline: &Cmdline) -> Result<String, String> {
 }
 
 /// Attaches `image_path` to a free loop device with ioctls; returns its path.
-fn setup_loop_ioctl(image_path: &str) -> Result<String, String> {
+fn setup_loop_ioctl(image_path: &str, block_size: u32) -> Result<String, String> {
     // Step 1: Open /dev/loop-control
     let ctrl_path = CString::new("/dev/loop-control").map_err(|_| "invalid loop-control path")?;
 
@@ -446,10 +531,10 @@ fn setup_loop_ioctl(image_path: &str) -> Result<String, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        return attach_loop_fd(fd2, image_path, &loop_dev_path, loop_num as u32);
+        return attach_loop_fd(fd2, image_path, &loop_dev_path, loop_num as u32, block_size);
     }
 
-    attach_loop_fd(loop_fd, image_path, &loop_dev_path, loop_num as u32)
+    attach_loop_fd(loop_fd, image_path, &loop_dev_path, loop_num as u32, block_size)
 }
 
 /// Attaches `image_path` to the open loop device `loop_fd`, which is closed afterwards.
@@ -458,6 +543,7 @@ fn attach_loop_fd(
     image_path: &str,
     loop_dev_path: &str,
     loop_num: u32,
+    block_size: u32,
 ) -> Result<String, String> {
     let _loop_guard = FdGuard(loop_fd);
 
@@ -484,8 +570,10 @@ fn attach_loop_fd(
     }
     drop(img_guard); // kernel has the reference now, close our fd
 
-    // EROFS needs 4096-byte sectors; loop devices default to 512 and mount fails with EINVAL
-    let _ = unsafe { libc::ioctl(loop_fd, LOOP_SET_BLOCK_SIZE as _, 4096u64) };
+    // EROFS needs 4096-byte sectors; iso9660 wants the 512 default. 0 = leave default.
+    if block_size != 0 {
+        let _ = unsafe { libc::ioctl(loop_fd, LOOP_SET_BLOCK_SIZE as _, block_size as u64) };
+    }
 
     // Step 6: LOOP_SET_STATUS64 — record backing filename (cosmetic, ignore failure)
     let mut info: LoopInfo64 = unsafe { mem::zeroed() };
@@ -541,7 +629,7 @@ fn setup_loop_device(
 
     // Step 3: Attach image to free loop device via raw ioctls (NO losetup binary)
     klog!("  Step 3: Attaching {} to loop device...", loop_image_path);
-    let loop_device = setup_loop_ioctl(&full_image_path).map_err(|e| {
+    let loop_device = setup_loop_ioctl(&full_image_path, 4096).map_err(|e| {
         let _ = umount2(iso_mount_path, MntFlags::MNT_DETACH);
         format!("loop device setup failed: {}", e)
     })?;

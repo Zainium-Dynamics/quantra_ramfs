@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "quantra-ramfs"
-version = "6.1.7"
+version = "6.1.8"
 dependencies = [
  "libc",
  "nix",
@@ -126,9 +126,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "zainium-fsverity"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e84c539d3c686c1858d32e8fd6a97160ebc24d89a76e8968e75844fc78de382"
+checksum = "0e7e61d989dcef14e7bedb0766f47885f22bc62c3b2961dcf80d9fdde1e0b115"
 dependencies = [
  "hex",
  "libc",

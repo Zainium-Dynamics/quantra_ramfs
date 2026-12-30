@@ -534,7 +534,13 @@ fn setup_loop_ioctl(image_path: &str, block_size: u32) -> Result<String, String>
         return attach_loop_fd(fd2, image_path, &loop_dev_path, loop_num as u32, block_size);
     }
 
-    attach_loop_fd(loop_fd, image_path, &loop_dev_path, loop_num as u32, block_size)
+    attach_loop_fd(
+        loop_fd,
+        image_path,
+        &loop_dev_path,
+        loop_num as u32,
+        block_size,
+    )
 }
 
 /// Attaches `image_path` to the open loop device `loop_fd`, which is closed afterwards.
